@@ -2,9 +2,9 @@
 
 **See every change an AI agent made to your Figma frame, marked on the canvas. The ones it didn't tell you about come first.**
 
-![A dashboard in Figma with 25 numbered highlights, next to a change list that starts with three unreported changes](assets/hero.png)
+![A dashboard in Figma with three amber highlights, next to a list titled 3 to check](assets/hero.png)
 
-*A demo screen with 25 changes. I left 3 out of the agent's report on purpose, to test that the skill catches them.*
+*The check first view. This demo screen has 25 changes. I left 3 out of the agent's report on purpose, and those are the 3 it shows.*
 
 ## Why
 
@@ -14,7 +14,7 @@ This skill duplicates your frame, lets the agent edit the copy, then compares th
 
 - **Numbered highlights** on the edited frame, down to the exact word that changed.
 - **A change list** beside it, with old and new values. Each title links to its layer.
-- **Priority order:** changes the agent didn't report, then content and structure, then styling.
+- **Check first:** after an agent edits your frame, you start with only the changes it didn't report. Ask for the rest when you want them.
 
 Your original frame isn't edited.
 
@@ -58,11 +58,17 @@ Add `-g` to use it in all your projects.
 
 > Make these changes to [Figma frame link] and show me the visual diff: …
 
+**See every change, not only the ones to check**
+
+> Show me all the changes
+
+The full view lists unreported changes first, then content and structure, then styling.
+
 **Compare two frames you already have**
 
 > What changed between [frame link] and [frame link]?
 
-There's no agent report to check in this case, so nothing is marked as unreported.
+This shows every change. There's no agent report to check in this case, so nothing is marked as unreported. On a big page, ask for content and structure only to leave styling out.
 
 **Clear the highlights**
 
@@ -74,15 +80,21 @@ You can also delete the "Change highlights" and "Change list" layers yourself.
 
 | Mark | Meaning |
 |---|---|
-| Amber, "was …" or "not reported" | The agent didn't report this. Check it first |
+| Amber, such as "was “14”", "Corner radius was 12" or "not reported" | The agent didn't report this. Check it first |
 | Blue | Content or component edited |
 | Green | Added or shown |
 | Red line | Removed or hidden |
 | Purple | Moved |
 | Grey dashed outline or grey band | Styling or spacing |
 
+The check first view shows only the amber marks. Blue, green, red, purple and grey appear in the full view, or when there's no agent report.
+
+Some settings change without changing how the frame looks. These are counted at the bottom of the list, not drawn.
+
 <details>
-<summary>See the full change list</summary>
+<summary>See the same screen with all 25 changes</summary>
+
+<img src="assets/all-changes.png" alt="The same dashboard with all 25 changes numbered and highlighted">
 
 <img src="assets/change-list.png" width="440" alt="Change list with 25 changes: 3 to check first, 8 content and structure, 14 styling">
 
@@ -102,10 +114,11 @@ Everything runs through Figma's own MCP server. The scripts make no network requ
 
 - Compares two frames, not version history.
 - You can't keep or undo single changes from the diff.
+- Checks which layers and kinds of change were reported, not whether the report is right. A typo inside a reported text edit isn't marked.
 - Doesn't report renamed layers, or token swaps where the value stays the same.
 - Layers that are deleted and rebuilt show as removed and added.
 - Ranks changes by type. It doesn't judge whether a change is good.
-- Not yet tested on large, messy production files.
+- Tested on one large real page so far (about 12,900 px tall). Other big or messy files may still trip it up.
 
 ## Contributing
 
