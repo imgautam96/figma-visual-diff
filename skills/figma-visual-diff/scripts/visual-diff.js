@@ -8,6 +8,7 @@ async function visualDiff(cfg) {
   if (cfg.clear) return { cleared: true };
   const A = await figma.getNodeByIdAsync(cfg.before || B.getSharedPluginData(NS, 'before'));
   if (!A) throw new Error('Before frame not found. Pass cfg.before.');
+  if (pageOf(A) !== page) await pageOf(A).loadAsync();
 
   // ---------- formatting ----------
   const rgb = h => ({ r: parseInt(h.slice(1, 3), 16) / 255, g: parseInt(h.slice(3, 5), 16) / 255, b: parseInt(h.slice(5, 7), 16) / 255 });
@@ -122,6 +123,10 @@ async function visualDiff(cfg) {
   }
 
   // ---------- find changes ----------
+  const close = (p, q) => Math.abs(p - q) < .6, abs = n => n.absoluteBoundingBox, sized = (a, b) => close(a.width, b.width) && close(a.height, b.height);
+  // Content that shows outside a frame only matters when clipping is off
+  const spills = n => { const p = abs(n); return !n.clipsContent && !!p && 'children' in n && n.children.some(c => { const q = c.visible && c.absoluteRenderBounds; return q && (q.x < p.x - .6 || q.y < p.y - .6 || q.x + q.width > p.x + p.width + .6 || q.y + q.height > p.y + p.height + .6); }); };
+  const calm = [];
   const items = [], push = (kind, node, rows, ids, x = {}) => items.push({ kind, nodes: [node], rows, ids, ...x });
   const slot = a => {
     const pb = bBy.get(a.parent.id), sib = a.parent.children, i = sib.indexOf(a); let prev = null, next = null; const ok = c => { const q = bBy.get(c.id); return q && q.visible && q.parent === pb ? q : null; };
@@ -152,7 +157,7 @@ async function visualDiff(cfg) {
           const d = y.children[i]; if (!d || d.type !== c.type) return; const ref = d.componentPropertyReferences || {};
           if (c.visible !== d.visible && !ref.visible) rows.push([d.name + ' visibility', c.visible ? 'Visible' : 'Hidden', d.visible ? 'Visible' : 'Hidden']);
           if (!d.visible || !c.visible) return;
-          if (!ref.mainComponent) for (const r of delta(c, d, { sub: true }).d) { if (r[0] === 'Text' && ref.characters) continue; rows.push([r[0] === 'Text' ? 'Text' : d.name + ' ' + r[0].toLowerCase(), r[1], r[2]]); }
+          if (!ref.mainComponent) for (const r of delta(c, d, { sub: true }).d) { if (r[0] === 'Text' && ref.characters) continue; if (r[0] === 'Clip content' && !spills(c) && !spills(d)) { calm.push(a.id); continue; } rows.push([r[0] === 'Text' ? 'Text' : d.name + ' ' + r[0].toLowerCase(), r[1], r[2]]); }
           sub(c, d);
         });
       };
@@ -200,16 +205,59 @@ async function visualDiff(cfg) {
       if (!old && !nw) return { s, e, old: 'Spacing', nw: 'Changed' }; if (!nw) { while (s > 0 && /\s/.test(n[s - 1])) s--; e = s; } return { s, e, old: j2(old), nw: j2(nw), gone: !nw && old };
     });
   };
-  const list = [], gm = new Map();
-  for (const it of items) { const key = it.kind === 'Edited' && !it.range && !it.shifted && !it.rows.some(r => r[0] === 'Text') ? it.nodes[0].name + JSON.stringify(it.rows) + (it.nodes[0].parent || {}).id : null; if (key && gm.has(key)) { const g = gm.get(key); g.nodes.push(it.nodes[0]); g.ids.push(...it.ids); } else { if (key) gm.set(key, it); list.push(it); } }
   const rawLog = B.getSharedPluginData(NS, 'log'), log = rawLog ? new Map() : null;
   if (log) for (const e of JSON.parse(rawLog)) { const id = typeof e === 'string' ? e : e.id, k = typeof e === 'string' || !e.kinds ? ['all'] : e.kinds; log.set(id, [...(log.get(id) || []), ...k]); }
+  // Same words in new layers: one entry instead of a removed and an added one
+  const words = t => t.replace(/\s+/g, ' ').trim(), textsIn = n => n.type === 'TEXT' ? [n] : 'findAllWithCriteria' in n ? n.findAllWithCriteria({ types: ['TEXT'] }) : [], looks = (ts, k) => ts.flatMap(t => perChar(t, ...TEXT_PROPS[k]).filter((v, i) => /\S/.test(t.characters[i]))).join('|');
+  for (const it of [...items]) {
+    if (it.kind !== 'Removed' || it.from.type !== 'TEXT') continue;
+    const hit = items.find(q => { if (q.kind !== 'Added' || q.note) return false; const ts = textsIn(q.nodes[0]); return ts.length && words(ts.map(t => t.characters).join(' ')) === words(it.from.characters) && Object.keys(TEXT_PROPS).every(k => looks(ts, k) === looks([it.from], k)); });
+    if (hit) { const k = textsIn(hit.nodes[0]).length; hit.kind = 'Moved'; hit.note = k > 1 ? 'Same words, now in ' + k + ' layers' : 'Same words, in a new layer'; hit.ids.push(...it.ids); items.splice(items.indexOf(it), 1); }
+  }
+  // A layer resized in proportion: one entry, not one for every value inside it
+  const nums = t => (t.match(/-?\d+(\.\d+)?/g) || []).map(Number), bare = t => t.replace(/-?\d+(\.\d+)?/g, '#');
+  const scaled = (r, k) => { if (/#[0-9A-F]{6}/.test(r[1] + r[2]) || /^(Opacity|Order|Layer order|Parent|Text|Image.*)$/.test(r[0]) || bare(r[1]) !== bare(r[2])) return false; const p = nums(r[1]), q = nums(r[2]); return p.length > 0 && p.every((v, i) => Math.abs(v * k - q[i]) < .03 + Math.abs(v) * .002); };
+  const ratio = (a, b) => { const k = b.width / a.width; return a.width > 40 && a.height > 40 && Math.abs(k - 1) > .03 && Math.abs(b.height / a.height - k) < .01 ? k : 0; };
+  const inside = (n, r) => { for (; n && n !== B; n = n.parent) if (n === r) return true; return false; };
+  const roots = []; each(B, b => { const a = sm.get(b.id), k = a && a !== A && 'children' in b && b.children.length && ratio(a, b); if (k && !roots.some(r => inside(b, r.b))) roots.push({ a, b, k }); });
+  for (const { a, b, k } of roots) {
+    const hit = items.filter(it => it.kind === 'Edited' && inside(it.nodes[0], b) && it.rows.some(r => scaled(r, k))); if (hit.length < 3 && !(hit[0] && hit[0].rows.length > 3)) continue;
+    for (const it of hit) { it.rows = it.rows.filter(r => !scaled(r, k)); if (!it.rows.length) items.splice(items.indexOf(it), 1); else if (it.rows.every(r => LAYOUT.test(r[0]))) it.shifted = null; }
+    const own = items.find(it => it.kind === 'Edited' && it.nodes[0] === b), row = ['Size', num(a.width) + ' × ' + num(a.height), num(b.width) + ' × ' + num(b.height)], note = 'Everything inside scaled to ' + pct(k);
+    if (own) { own.rows.unshift(row); own.note = own.note || note; } else items.push({ kind: 'Edited', nodes: [b], rows: [row], ids: [a.id], note, solo: true });
+  }
+  // Settings that changed without changing how the frame looks: counted, not listed
+  const painted = n => n.type === 'INSTANCE' || ['fills', 'strokes'].some(k => Array.isArray(n[k]) && n[k].some(p => p.visible !== false && (p.opacity ?? 1) > 0)) || ('effects' in n && n.effects.some(e => e.visible));
+  const SOFT = /^(Gap|Padding|Direction|Distribution|Cross alignment|Wrap|Width|Height|Size|Width sizing|Height sizing|Placement|Clip content|Text align|Vertical align)$/;
+  const looksSame = (a, b, rows) => {
+    if (a.type === 'TEXT') { const p = a.absoluteRenderBounds, q = b.absoluteRenderBounds, m = abs(a), n = abs(b); return !!(p && q && m && n) && sized(p, q) && close(p.x - m.x, q.x - n.x) && close(p.y - m.y, q.y - n.y); }
+    if ((painted(a) || painted(b)) && !sized(a, b)) return false;
+    if (spills(a) !== spills(b) && rows.some(r => r[0] === 'Clip content')) return false;
+    if (rows.every(r => /sizing$|^(Placement|Wrap|Clip content)$/.test(r[0])) && sized(a, b)) return true;
+    const m = abs(a), n = abs(b);
+    return !!(m && n) && kidsOf(b).every(c => { const s = sm.get(c.id); if (!c.visible || !s || s.parent !== a || !s.visible) return true; const p = abs(s), q = abs(c); return !!(p && q) && close(p.x - m.x, q.x - n.x) && close(p.y - m.y, q.y - n.y) && sized(p, q); });
+  };
+  const isQuiet = it => it.kind === 'Edited' ? !it.content && !it.range && !it.solo && it.rows.length > 0 && it.rows.every(r => SOFT.test(r[0])) && looksSame(sm.get(it.nodes[0].id), it.nodes[0], it.rows) : (it.kind === 'Added' || it.kind === 'Removed') && /^(New group|Group removed)/.test(it.note || '') && !painted(it.nodes[0]);
+  const quiet = items.filter(isQuiet), toldAbout = it => { const k = it.ids.flatMap(i => log.get(i) || []); return k.includes('all') || (it.kind === 'Edited' ? it.rows.every(r => k.includes(LAYOUT.test(r[0]) ? 'layout' : 'style')) : k.includes('structure')); };
+  const quietUnreported = log ? quiet.filter(it => !toldAbout(it)).length + calm.filter(i => !(log.get(i) || []).some(k => k === 'all' || k === 'style')).length : 0;
+  // One entry for the same styling edit on many layers, but never mix reported and unreported ones
+  const list = [], gm = new Map();
+  for (const it of items) {
+    if (quiet.includes(it)) continue;
+    const key = it.kind === 'Edited' && !it.content && !it.range && !it.shifted && !it.solo && !it.rows.some(r => r[0] === 'Text') ? JSON.stringify([it.rows, log ? [...new Set(log.get(it.ids[0]) || [])].sort() : '']) : null;
+    if (key && gm.has(key)) { const g = gm.get(key); g.nodes.push(it.nodes[0]); g.ids.push(...it.ids); } else { if (key) gm.set(key, it); list.push(it); }
+  }
+  // The same layer added or removed in three or more places: one entry
+  const rk = it => (it.kind === 'Added' || it.kind === 'Removed') && !it.note && !generic.test(it.nodes[0].name) && it.nodes[0].name !== (it.nodes[0].characters || '') ? JSON.stringify([it.kind, it.nodes[0].name, it.nodes[0].type, log ? it.ids.some(i => (log.get(i) || []).some(k => k === 'all' || k === 'structure')) : 0]) : '';
+  const rg = {}; for (const it of list) { const k = rk(it); if (k) (rg[k] = rg[k] || []).push(it); }
+  for (const g of Object.values(rg)) if (g.length > 2) { const [f, ...o] = g, ts = [...new Set(g.map(i => (firstText(i.nodes[0]) || { characters: '' }).characters).filter(Boolean))]; f.nodes = g.map(i => i.nodes[0]); f.ids = g.flatMap(i => i.ids); if (f.from) f.froms = g.map(i => i.from); f.note = 'In ' + g.length + ' places' + (ts.length ? ': ' + ts.slice(0, 3).map(t => '“' + short(t, 24) + '”').join(', ') + (ts.length > 3 ? ' and ' + (ts.length - 3) + ' more' : '') : ''); for (const i of o) list.splice(list.indexOf(i), 1); }
   const count = {}; each(B, n => count[n.name] = (count[n.name] || 0) + 1);
   const autoName = n => n.type === 'TEXT' && ((sm.get(n.id) || n).characters.replace(/\s+/g, ' ').startsWith(n.name.replace(/\s+/g, ' ').slice(0, 12)) || n.characters.replace(/\s+/g, ' ').startsWith(n.name.replace(/\s+/g, ' ').slice(0, 12)));
   const context = n => { for (let p = n.parent; p && p !== A && p !== B && p.type !== 'PAGE'; p = p.parent) { if (generic.test(p.name)) continue; if (count[p.name] === 1) return nice(p.name); const f = 'findOne' in p && p.findOne(x => x.type === 'TEXT' && x !== n); if (f) return short(f.characters, 26); } return ''; };
   for (const it of list) {
     const n = it.nodes[0], tr = it.rows.find(r => r[0] === 'Text'), t = firstText(n), img = Array.isArray(n.fills) && n.fills.some(f => f.type === 'IMAGE');
-    it.title = it.nodes.length > 1 ? nice(n.name) + ' × ' + it.nodes.length : n.type === 'TEXT' && (autoName(n) || generic.test(n.name)) ? '“' + short(n.characters, 38) + '”' : img ? 'Image (' + n.name + ')' : generic.test(n.name) ? plain(n) : (count[n.name] || 0) > 1 ? (n.type === 'TEXT' && !tr ? nice(n.name) + ' “' + short(n.characters, 28) + '”' : nice(n.name) + (context(n) ? ', ' + context(n) : '')) : nice(n.name);
+    it.title = it.nodes.length > 1 && it.nodes.every(m => m.name === n.name) ? nice(n.name) + ' × ' + it.nodes.length : n.type === 'TEXT' && (autoName(n) || generic.test(n.name)) ? '“' + short(n.characters, 38) + '”' : img ? 'Image (' + n.name + ')' : generic.test(n.name) ? plain(n) : (count[n.name] || 0) > 1 ? (n.type === 'TEXT' && !tr ? nice(n.name) + ' “' + short(n.characters, 28) + '”' : nice(n.name) + (context(n) ? ', ' + context(n) : '')) : nice(n.name);
+    if (it.nodes.length > 1 && it.nodes.some(m => m.name !== n.name)) it.title += ' and ' + (it.nodes.length - 1) + ' more';
     if (tr && n.type === 'TEXT') { const h = hunks(tr[1], tr[2]); if (h && h.length) { it.hunks = h; const i = it.rows.indexOf(tr); it.rows.splice(i, 1, ...h.slice(0, 8).map(q => ['Text', q.old, q.nw])); if (h.length > 8) it.note = h.length - 8 + ' more text edits here'; } }
     else if (tr) { const h = hunks(tr[1], tr[2]); if (h && h.length === 1) { tr[1] = h[0].old; tr[2] = h[0].nw; } }
     if (it.range) { const c = n.characters, [s, e] = it.range; let l = s, r = e; while (l > 0 && !/\s/.test(c[l - 1])) l--; while (r < c.length && !/\s/.test(c[r])) r++; it.note = 'Only “' + short(c.slice(s, e), 30) + '”' + (c.slice(l, r) !== c.slice(s, e) ? ' in “' + short(c.slice(l, r), 30) + '”' : ''); }
@@ -220,8 +268,11 @@ async function visualDiff(cfg) {
     it.hidden = it.rows.length ? it.rows.filter(r => !known(kindOf(r))) : known('structure') ? [] : [1];
     it.unreported = it.hidden.length > 0; it.tier = it.unreported ? 1 : tr || it.content || it.kind !== 'Edited' ? 2 : 3;
   }
-  const out = () => ({ before: A.id, after: B.id, tracked, count: list.length, unreported: list.filter(i => i.unreported).length, items: list.map(i => (i.n ? i.n + '. ' : '') + '[' + ['', 'CHECK', 'content', 'style'][i.tier] + '] ' + i.kind + ' ' + i.title + (i.note ? ' (' + i.note + ')' : '') + (i.rows.length ? ': ' + i.rows.map(r => r[0] + ' ' + short(r[1], 40) + ' → ' + short(r[2], 40) + (i.unreported && i.hidden.includes(r) ? ' !' : '')).join('; ') : '')) });
-  if (cfg.draw === false || !list.length) return out();
+  for (const it of list) if (it.rows.length > 6 && !it.hunks) { const rank = r => it.hidden.includes(r) * 2 + (r[0] === 'Text'); it.rows.sort((p, q) => rank(q) - rank(p)); it.more = it.rows.length - 5; it.rows = it.rows.slice(0, 5); }
+  const nQuiet = quiet.length + calm.length, unrep = list.filter(i => i.unreported).length, check = cfg.view === 'check';
+  const inView = it => !check || (log ? it.tier === 1 : it.tier < 3);
+  const out = () => ({ before: A.id, after: B.id, tracked, view: check ? 'check' : 'all', report: !!log, count: list.length, unreported: unrep, drawn: list.filter(inView).length, noVisibleEffect: nQuiet, noVisibleEffectUnreported: quietUnreported, items: list.map(i => (i.n ? i.n + '. ' : '') + '[' + ['', 'CHECK', 'content', 'style'][i.tier] + '] ' + i.kind + ' ' + i.title + (i.note ? ' (' + i.note + ')' : '') + (i.rows.length ? ': ' + i.rows.map(r => r[0] + ' ' + short(r[1], 40) + ' → ' + short(r[2], 40) + (i.unreported && i.hidden.includes(r) ? ' !' : '')).join('; ') : '') + (i.more ? '; and ' + i.more + ' more values' : '')) });
+  if (cfg.draw === false || !list.length) { if (cfg.draw !== false && nQuiet) return { ...out(), note: 'Nothing drawn: only settings with no visible effect changed.' }; return out(); }
 
   // ---------- geometry ----------
   const fonts = new Map(), badFonts = new Set(), fk = f => f.family + '|' + f.style;
@@ -240,7 +291,7 @@ async function visualDiff(cfg) {
   const bb = n => { const r = (n.type === 'TEXT' && n.absoluteRenderBounds) || n.absoluteBoundingBox || B.absoluteBoundingBox; return { x: r.x, y: r.y, w: r.width, h: r.height }; }, grow = (r, p) => ({ ...r, x: r.x - p, y: r.y - p, w: r.w + 2 * p, h: r.h + 2 * p });
   for (const it of list) {
     const n = it.nodes[0]; it.boxes = [];
-    if (it.from) { const s = slot(it.from); it.boxes = [s ? { ...s, line: true } : grow(bb(bBy.get(it.from.parent.id)), 3)]; continue; }
+    if (it.from) { it.boxes = (it.froms || [it.from]).map(f => { const s = slot(f); return s ? { ...s, line: true } : grow(bb(bBy.get(f.parent.id)), 3); }); continue; }
     if (it.hunks && it.rows.every(r => r[0] === 'Text')) for (const h of it.hunks) { const w = wordBox(n, h.s, h.e); if (!w) { it.boxes = []; break; } it.boxes.push(h.gone ? { x: w.x + 1, y: w.y + 2, w: 3, h: w.h - 4, line: true, right: w.right, old: h.gone } : { ...grow(w, 1), tint: true, old: h.old }); }
     if (it.range) { const w = wordBox(n, ...it.range); if (w) it.boxes = [grow(w, 1)]; }
     if (it.boxes.length) continue;
@@ -259,11 +310,11 @@ async function visualDiff(cfg) {
   const stack = (d, name, gap = 0, pad = [0, 0, 0, 0]) => { const f = figma.createAutoLayout(d, { name, itemSpacing: gap }); f.fills = []; [f.paddingTop, f.paddingRight, f.paddingBottom, f.paddingLeft] = pad; return f; };
   const badge = (it, was) => { const c = col(it), f = stack('HORIZONTAL', 'Badge ' + it.n, 6, [2, was ? 8 : 4, 2, was ? 8 : 4]); f.minWidth = 22; f.primaryAxisAlignItems = f.counterAxisAlignItems = 'CENTER'; f.cornerRadius = 10; f.fills = P(it.tier === 3 ? '#FFFFFF' : c); if (it.tier === 3) f.strokes = P(c); f.appendChild(T(String(it.n), 'Bold', 12, 16, it.tier === 3 ? '#334155' : '#FFFFFF')); if (was) f.appendChild(T(was, 'Medium', 12, 16, '#FFFFFF')); return f; };
   const ov = figma.createFrame(); page.appendChild(ov); ov.name = 'Change highlights (delete to clear)'; ov.setSharedPluginData(NS, 'for', B.id); ov.fills = []; ov.clipsContent = false; ov.resize(O.width, O.height); ov.x = O.x; ov.y = O.y;
-  for (const it of [...list].reverse()) for (const b of it.boxes) { const c = col(it), r = figma.createRectangle(); ov.appendChild(r); r.name = 'Highlight ' + it.n; r.resize(Math.max(1, b.w), Math.max(1, b.h)); r.x = b.x - O.x; r.y = b.y - O.y; if (b.line) { r.fills = P(c); r.cornerRadius = 1.5; } else if (b.gap) r.fills = P(c, .16); else { r.fills = b.tint ? P(c, it.tier === 1 ? .18 : .1) : []; r.strokes = P(c); r.strokeWeight = it.tier === 1 ? 2.5 : it.tier === 2 ? 1.5 : 1; if (it.tier === 3) r.dashPattern = [4, 3]; const cr = it.nodes[0].cornerRadius; r.cornerRadius = !b.tint && typeof cr === 'number' && cr ? cr + 3 : Math.min(4, b.h / 2); } }
+  for (const it of list.filter(inView).reverse()) for (const b of it.boxes) { const c = col(it), r = figma.createRectangle(); ov.appendChild(r); r.name = 'Highlight ' + it.n; r.resize(Math.max(1, b.w), Math.max(1, b.h)); r.x = b.x - O.x; r.y = b.y - O.y; if (b.line) { r.fills = P(c); r.cornerRadius = 1.5; } else if (b.gap) r.fills = P(c, .16); else { r.fills = b.tint ? P(c, it.tier === 1 ? .18 : .1) : []; r.strokes = P(c); r.strokeWeight = it.tier === 1 ? 2.5 : it.tier === 2 ? 1.5 : 1; if (it.tier === 3) r.dashPattern = [4, 3]; const cr = it.nodes[0].cornerRadius; r.cornerRadius = !b.tint && typeof cr === 'number' && cr ? cr + 3 : Math.min(4, b.h / 2); } }
   const solid = B.findAll(n => /^(TEXT|ELLIPSE|VECTOR)$/.test(n.type) && n.absoluteRenderBounds).map(n => { const r = n.absoluteRenderBounds; return { x: r.x, y: r.y, w: r.width, h: r.height, id: n.id }; }), placed = []; let clash = 0;
   const hit = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)) * Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
-  for (const it of list) for (const [bi, b] of it.boxes.entries()) {
-    if (b.gap && bi) continue; const first = it.unreported && it.hidden[0], was = it.tier !== 1 ? null : b.old ? (b.line ? 'removed “' : 'was “') + short(b.old, 24) + '”' : it.kind === 'Edited' && first && first[1] ? 'was ' + short(first[1], 24) : 'not reported', f = badge(it, was); ov.appendChild(f);
+  for (const it of list.filter(inView)) for (const [bi, b] of it.boxes.entries()) {
+    if (b.gap && bi) continue; const first = it.unreported && it.hidden[0], was = it.tier !== 1 ? null : b.old ? (b.line ? 'removed “' : 'was “') + short(b.old, 24) + '”' : it.kind === 'Edited' && first && first[1] ? (first[0] === 'Text' ? 'was ' : first[0] + ' was ') + short(first[1], 24) : 'not reported', f = badge(it, was); ov.appendChild(f);
     const W = f.width, H = f.height, cx = b.x + b.w / 2 - W / 2, cy = b.y + b.h / 2 - H / 2, own = b.right !== undefined, cand = []; if (own) cand.push([Math.max(b.right, b.x + b.w) + 6, cy]);
     cand.push([b.x - W, cy], [b.x + b.w, cy], [b.x + b.w - W / 2, b.y - H / 2], [b.x - W / 2, b.y - H / 2], [b.x + b.w - W / 2, b.y + b.h - H / 2], [b.x - W / 2, b.y + b.h - H / 2], [cx, b.y - H], [cx, b.y + b.h], [b.x + b.w - W * 2, b.y - H / 2], [b.x + W, b.y - H / 2]); if (own) cand.push([Math.max(b.right, b.x + b.w) + 6 + W + 4, cy]);
     let best = null; cand.forEach(([x, y], k) => { const q = { x, y, w: W, h: H }; let s = k * 2; for (const o of solid) if (!(own && (k === 0 || k === cand.length - 1) && o.id === it.nodes[0].id)) s += hit(q, o) * 3; for (const o of placed) s += hit(grow(q, 1), o) * 8; if (x < O.x || y < O.y || x + W > O.x + O.width || y + H > O.y + O.height) s += 400; if (!best || s < best.s) best = { s, q }; });
@@ -272,17 +323,25 @@ async function visualDiff(cfg) {
   ov.locked = true;
 
   // ---------- draw change list ----------
-  const pn = stack('VERTICAL', 'Change list', 20, [20, 20, 20, 20]); page.appendChild(pn); pn.setSharedPluginData(NS, 'for', B.id); pn.fills = P('#FFFFFF'); pn.cornerRadius = 12; pn.strokes = P('#D4D4D8'); pn.resize(440, 100); pn.counterAxisSizingMode = 'FIXED'; pn.primaryAxisSizingMode = 'AUTO'; pn.appendChild(T(list.length + (list.length === 1 ? ' change' : ' changes'), 'Semi Bold', 20, 28, '#18181B'));
+  const pn = stack('VERTICAL', 'Change list', 20, [20, 20, 20, 20]); page.appendChild(pn); pn.setSharedPluginData(NS, 'for', B.id); pn.fills = P('#FFFFFF'); pn.cornerRadius = 12; pn.strokes = P('#D4D4D8'); pn.resize(440, 100); pn.counterAxisSizingMode = 'FIXED'; pn.primaryAxisSizingMode = 'AUTO';
+  const many = (n, w) => n + ' ' + w + (n === 1 ? '' : 's'), line = s => { const d = T(s, 'Regular', 13, 18, '#52525B'); pn.appendChild(d); d.layoutSizingHorizontal = 'FILL'; d.textAutoResize = 'HEIGHT'; return d; };
+  pn.appendChild(T(check && log ? (unrep ? unrep + ' to check' : 'Nothing to check') : many(list.length, 'change'), 'Semi Bold', 20, 28, '#18181B'));
+  if (check && log && !unrep) line(list.length === 1 ? 'The agent reported the one change found.' : 'The agent reported all ' + list.length + ' changes found.');
+  if (check && !log) line('There’s no agent report to check against, so this shows content and structure only.');
   for (const [t, h, s] of [[1, 'Check these first', 'The agent didn’t report these.'], [2, 'Content and structure', ''], [3, 'Styling', '']]) {
-    const g = list.filter(i => i.tier === t); if (!g.length) continue; const sec = stack('VERTICAL', h, 10); pn.appendChild(sec); sec.layoutSizingHorizontal = 'FILL'; const hd = stack('VERTICAL', 'Section header'); sec.appendChild(hd); hd.appendChild(T(h + ' (' + g.length + ')', 'Semi Bold', 15, 22, t === 1 ? '#7A4100' : '#18181B')); if (s) hd.appendChild(T(s, 'Regular', 13, 18, '#52525B'));
+    const g = list.filter(i => i.tier === t && inView(i)); if (!g.length) continue; const sec = stack('VERTICAL', h, 10); pn.appendChild(sec); sec.layoutSizingHorizontal = 'FILL'; const hd = stack('VERTICAL', 'Section header'); sec.appendChild(hd); if (!check || t !== 1) hd.appendChild(T(h + ' (' + g.length + ')', 'Semi Bold', 15, 22, t === 1 ? '#7A4100' : '#18181B')); if (s) hd.appendChild(T(s, 'Regular', 13, 18, '#52525B'));
     for (const it of g) {
       const r = stack('HORIZONTAL', it.n + ' ' + it.title, 10, t === 1 ? [10, 12, 10, 12] : [0, 0, 0, 0]); sec.appendChild(r); r.layoutSizingHorizontal = 'FILL'; if (t === 1) { r.fills = P('#FFF5E0'); r.cornerRadius = 8; } r.appendChild(badge(it)); const st = stack('VERTICAL', 'Details', 1); r.appendChild(st); st.layoutSizingHorizontal = 'FILL';
       const kd = it.kind === 'Edited' ? '' : it.kind + ': ', tt = T(kd + it.title, 'Medium', 13, 20, '#18181B'); st.appendChild(tt); tt.textTruncation = 'ENDING'; tt.maxLines = 1; tt.layoutSizingHorizontal = 'FILL'; if (kd) { tt.setRangeFills(0, kd.length, P(t === 1 ? AMBER : KIND[it.kind])); tt.setRangeFontName(0, kd.length, { family: 'Inter', style: 'Semi Bold' }); }
       let tg = it.from ? bBy.get(it.from.parent.id) : it.nodes[0]; while (tg && tg.type !== 'PAGE') { try { tt.setRangeHyperlink(0, tt.characters.length, { type: 'NODE', value: tg.id }); break; } catch (e) { tg = tg.parent; } }
       const para = s => { const d = T(s, 'Regular', 13, 18, '#52525B'); st.appendChild(d); d.layoutSizingHorizontal = 'FILL'; d.textAutoResize = 'HEIGHT'; return d; }; if (it.note) para(it.note);
       for (const row of it.rows) { const [p, o, nw] = row, so = /^#[0-9A-F]{6}$/.test(o), sn = /^#[0-9A-F]{6}$/.test(nw), s1 = (so ? '■ ' : '') + short(o, 44), s2 = (sn ? '■ ' : '') + short(nw, 44), full = p + '  ' + s1 + ' → ' + s2 + (t === 1 && it.hidden.length < it.rows.length && it.hidden.includes(row) ? '  (not reported)' : ''), d = para(full), a = p.length + 2, b = a + s1.length, c = b + 3, e = c + s2.length; if (so) d.setRangeFills(a, a + 1, P(o)); if (!/Order|order|Parent/.test(p) && o !== 'None') d.setRangeTextDecoration(a + (so ? 2 : 0), b, 'STRIKETHROUGH'); d.setRangeFontName(c, e, { family: 'Inter', style: t === 3 ? 'Medium' : 'Semi Bold' }); d.setRangeFills(c, e, P('#18181B')); if (sn) d.setRangeFills(c, c + 1, P(nw)); if (e < full.length) d.setRangeFills(e, full.length, P('#7A4100')); }
+      if (it.more) para('and ' + it.more + ' more values');
     }
   }
+  const rest = [[2, 'content and structure'], [3, 'styling']].map(([t, w]) => [list.filter(i => i.tier === t && !inView(i)).length, w]).filter(r => r[0]), left = rest.reduce((n, r) => n + r[0], 0);
+  if (left) line('Not shown: ' + (rest.length > 1 ? many(left, log ? 'reported change' : 'change') + ' (' + rest.map(r => r[0] + ' ' + r[1]).join(', ') + ')' : many(left, (log ? 'reported ' : '') + rest[0][1] + ' change')) + '. Ask for all changes to see ' + (left === 1 ? 'it.' : 'them.'));
+  if (nQuiet) line(many(nQuiet, 'setting') + ' changed with no visible effect' + (quietUnreported ? ', ' + quietUnreported + ' not reported' : '') + '. Not drawn.');
   pn.x = O.x + O.width + 32; pn.y = O.y;
   for (let go = true; go;) { go = false; for (const c of page.children) { if (c === pn || c === ov || c.id === B.id || !c.width) continue; if (c.x < pn.x + pn.width && c.x + c.width > pn.x && c.y < pn.y + pn.height && c.y + c.height > pn.y) { pn.x = c.x + c.width + 32; go = true; } } }
   return { ...out(), highlights: ov.id, changeList: pn.id, crowdedBadges: clash };
